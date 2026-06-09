@@ -72,6 +72,14 @@ def _parse_dataset_str(dataset_str: str):
         class_ = NYU
         if "split" in kwargs:
             kwargs["split"] = NYU.Split[kwargs["split"]]
+    elif name == "ImageFolder":
+        from torchvision.datasets import ImageFolder
+        class CustomImageFolder(ImageFolder):
+            def __init__(self, root, transform=None, target_transform=None, transforms=None, **kwargs):
+                super().__init__(root=root, transform=transform, target_transform=target_transform)
+                if transforms is not None:
+                    self.transforms = transforms
+        class_ = CustomImageFolder
     else:
         raise ValueError(f'Unsupported dataset "{name}"')
 
