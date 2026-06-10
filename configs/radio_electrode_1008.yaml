@@ -1,45 +1,10 @@
 MODEL:
   WEIGHTS: ''
 compute_precision:
-  grad_scaler: true
-  teacher:
-    backbone:
-      sharding_strategy: SHARD_GRAD_OP
-      mixed_precision:
-        param_dtype: fp16
-        reduce_dtype: fp16
-        buffer_dtype: fp32
-    dino_head:
-      sharding_strategy: SHARD_GRAD_OP
-      mixed_precision:
-        param_dtype: fp16
-        reduce_dtype: fp16
-        buffer_dtype: fp32
-    ibot_head:
-      sharding_strategy: SHARD_GRAD_OP
-      mixed_precision:
-        param_dtype: fp16
-        reduce_dtype: fp16
-        buffer_dtype: fp32
-  student:
-    backbone:
-      sharding_strategy: SHARD_GRAD_OP
-      mixed_precision:
-        param_dtype: fp16
-        reduce_dtype: fp16
-        buffer_dtype: fp32
-    dino_head:
-      sharding_strategy: SHARD_GRAD_OP
-      mixed_precision:
-        param_dtype: fp16
-        reduce_dtype: fp32
-        buffer_dtype: fp32
-    ibot_head:
-      sharding_strategy: SHARD_GRAD_OP
-      mixed_precision:
-        param_dtype: fp16
-        reduce_dtype: fp32
-        buffer_dtype: fp32
+  # 必须保留这三个 flat key，ac_compile_parallelize.py 第 189 行直接读取
+  param_dtype: bf16
+  reduce_dtype: fp32
+  sharding_strategy: SHARD_GRAD_OP
 dino:
   loss_weight: 1.0
   head_n_prototypes: 65536
@@ -53,13 +18,13 @@ ibot:
   mask_ratio_min_max:
   - 0.1
   - 0.5
-  separate_head: false
+  separate_head: true            # [BUG5 FIX] ssl_meta_arch.py:40 断言 separate_head is True，不能设 false
   head_n_prototypes: 65536
   head_bottleneck_dim: 256
   head_nlayers: 3
   head_hidden_dim: 2048
 train:
-  batch_size_per_gpu: 8    # 适当放宽 batch size，利用 block_chunks 机制
+  batch_size_per_gpu: 1          # [BUG2 FIX] 1008x1008 => 3969 tokens，必须 bs=1 防 OOM
   # ImageFolder 格式：指向包含 unlabeled 子文件夹的目录
   dataset_path: ImageFolder:root=/Users/hank/data/electrode_100k
   output_dir: ./output/dinov3_electrode_1008
@@ -68,27 +33,25 @@ train:
   num_workers: 8
   OFFICIAL_EPOCH_LENGTH: 1250
   cache_dataset: true
-  centering: "centering"
-  cell_augmentation: false
+  centering: "sinkhorn_knopp"    # [BUG6 FIX] ssl_meta_arch.py:41 断言 centering == "sinkhorn_knopp"
 student:
   arch: vit_base
   patch_size: 16
   drop_path_rate: 0.3
   layerscale: 1.0e-05
-  drop_path_uniform: true
-  pretrained_weights: '../radio_as_dinov3_init.pth' # DINOv3 会在这个位置读取初始权重
+  resume_from_teacher_chkpt: '../radio_as_dinov3_init.pth' # [BUG1 FIX] init_weights() 只读这个 key
   ffn_layer: "mlp"
-  block_chunks: 4          # [显存救星] 切块计算注意力，防止大分辨率 OOM
-  qkv_bias: false          # 根据 RADIO 结构配置
+  block_chunks: 0                # [必须为 0] DINOv3 已弃用 block_chunks：逐块 FSDP/激活重算/编译在 fsdp/ac_compile_parallelize.py 里直接遍历 model.blocks 完成。设 >0 不省任何显存(省显存靠 SDPA+FSDP2+AC)，只会把 self.chunked_blocks 翻成 True，去踩 train/param_groups.py:48 的层号误算(对扁平命名的 blocks 会 int('attn') 报错或算错 layerwise lr)
+  qkv_bias: false                # 根据 RADIO 结构配置
   proj_bias: true
   ffn_bias: true
-  n_storage_tokens: 4      # 核心变更：对应 DINOv3 中的 register tokens
+  n_storage_tokens: 4            # 核心变更：对应 DINOv3 中的 register tokens
   untie_cls_and_patch_norms: false
   untie_global_and_local_cls_norm: false
-  pos_embed_rope_base: 10000.0 # 核心变更：增大 RoPE 周期，适应 1008 超高分辨率下的长序列
-  # RoPE 参数默认从零开始学
+  pos_embed_rope_base: 100.0     # [适配 1008] 与 DINOv3 全部官方 config 一致(含 dinov3_vit7b16_high_res_adapt)。RoPE 坐标在 forward 里归一化到 [-1,1]，与分辨率无关，故高分辨率无需改 base；base 决定频率跨度(periods∈[1,base])，过大(如10000)会让多数频率角度几乎不变、削弱位置区分。RoPE 无可学习参数(periods 是 register_buffer)，不存在"从零学"
+  pos_embed_rope_rescale_coords: 2  # [适配 1008] 官方高分辨率适配(high_res_adapt)所用的坐标尺度增强，提升跨分辨率/高分辨率鲁棒性——这才是 DINOv3 适配 1008 的正确机制，而非加大 base
 teacher:
-  momentum_teacher: 0.998  # 考虑到要学 RoPE，Teacher 动量稍微软一点，给 Student 探索空间
+  momentum_teacher: 0.998        # 考虑到要学 RoPE，Teacher 动量稍微软一点，给 Student 探索空间
   final_momentum_teacher: 1.0
   warmup_teacher_temp: 0.04
   teacher_temp: 0.07
@@ -97,13 +60,12 @@ optim:
   epochs: 100
   weight_decay: 0.04
   weight_decay_end: 0.4
-  base_lr: 0.0001          # 提升基础学习率（1e-4），因为我们去掉了 scaling_rule
-  lr: 0. 
+  lr: 0.0001                     # [BUG7 FIX] 之前 lr=0 且 base_lr 是孤儿 key，模型不会学习
   warmup_epochs: 10
   min_lr: 1.0e-06
   clip_grad: 3.0
   freeze_last_layer_epochs: 1
-  scaling_rule: none
+  scaling_rule: sqrt_wrt_1024    # [BUG7 FIX] 使用标准缩放规则，none 无法被处理
   patch_embed_lr_mult: 0.2
   layerwise_decay: 0.9
   adamw_beta1: 0.9
@@ -116,7 +78,7 @@ crops:
   local_crops_scale:
   - 0.15                   
   - 0.5
-  global_crops_size: 1008  # ✅ 您要求的超大宏观尺度
-  local_crops_size: 224    # 局部区域也不能太小
+  global_crops_size: 1008        # ✅ 您要求的超大宏观尺度
+  local_crops_size: 224          # 局部区域也不能太小
 evaluation:
   eval_period_iterations: 12500

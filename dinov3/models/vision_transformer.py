@@ -87,6 +87,7 @@ class DinoVisionTransformer(nn.Module):
         untie_cls_and_patch_norms: bool = False,
         untie_global_and_local_cls_norm: bool = False,
         device: Any | None = None,
+        block_chunks: int = 0,
         **ignored_kwargs,
     ):
         super().__init__()
@@ -156,7 +157,8 @@ class DinoVisionTransformer(nn.Module):
             for i in range(depth)
         ]
 
-        self.chunked_blocks = False
+        self.chunked_blocks = block_chunks > 0
+        self.block_chunks = block_chunks
         self.blocks = nn.ModuleList(blocks_list)
 
         # This norm is applied to everything, or when untying, to patch and mask tokens.
