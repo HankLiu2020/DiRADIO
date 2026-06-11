@@ -39,7 +39,7 @@ student:
   patch_size: 16
   drop_path_rate: 0.3
   layerscale: 1.0e-05
-  resume_from_teacher_chkpt: '../radio_as_dinov3_init.pth' # [BUG1 FIX] init_weights() 只读这个 key
+  resume_from_teacher_chkpt: 'radio_as_dinov3_init.pth' # [BUG1 FIX] init_weights() 只读这个 key。脚本已移入仓库根，转换产物 radio_as_dinov3_init.pth 也在仓库根，故用相对仓库根的路径(不再是 ../)
   ffn_layer: "mlp"
   block_chunks: 0                # [必须为 0] DINOv3 已弃用 block_chunks：逐块 FSDP/激活重算/编译在 fsdp/ac_compile_parallelize.py 里直接遍历 model.blocks 完成。设 >0 不省任何显存(省显存靠 SDPA+FSDP2+AC)，只会把 self.chunked_blocks 翻成 True，去踩 train/param_groups.py:48 的层号误算(对扁平命名的 blocks 会 int('attn') 报错或算错 layerwise lr)
   qkv_bias: false                # 根据 RADIO 结构配置
